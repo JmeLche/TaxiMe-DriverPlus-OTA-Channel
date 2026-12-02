@@ -1,0 +1,105 @@
+name: OTA release retention
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ota-release-retention
+  cancel-in-progress: false
+
+jobs:
+  retention:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_NAME: ${{ github.event_name }}
+      PUBLISHED_TAG: ${{ github.event.release.tag_name }}
+      EXPECTED_REPO: JmeLche/TaxiMe-DriverPlus-OTA-Channel
+      BASE_VERSION: 'v3.7'
+      APK_NAME: 'TaxiMe-DriverPlus-API102-v{version}.apk'
+      SIGNER_SHA256: '2663b02c17d8912a1f33cc4b6de76ab7e50b0eef928a44a6070409d18f1b71eb'
+    steps:
+      - name: Validate latest APK and keep the three newest stable releases
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$GITHUB_REPOSITORY" == "$EXPECTED_REPO" ]]
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          api="repos/$EXPECTED_REPO/releases"
+          gh api "$api/latest" > "$work/latest.json"
+          tag="$(jq -er '.tag_name' "$work/latest.json")"
+
+          if [[ "$EVENT_NAME" == release && "$PUBLISHED_TAG" != "$tag" ]]; then
+            echo "The published release is no longer latest. Skipping."
+            exit 0
+          fi
+
+          gh api --paginate --slurp "$api?per_page=100" > "$work/releases.json"
+          python3 - "$work" "$tag" "$BASE_VERSION" <<'PY'
+          import json, pathlib, re, sys
+
+          folder = pathlib.Path(sys.argv[1])
+          latest, baseline = sys.argv[2:]
+          pattern = re.compile(r"v[0-9]+(?:\.[0-9]+){1,2}")
+
+          def version(tag):
+              parts = tuple(map(int, tag[1:].split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          if not pattern.fullmatch(latest) or version(latest) < version(baseline):
+              sys.exit("Latest tag is outside the configured version range.")
+
+          pages = json.loads((folder / "releases.json").read_text())
+          eligible = [
+              item for page in pages for item in page
+              if not item["draft"] and not item["prerelease"]
+              and pattern.fullmatch(item["tag_name"])
+          ]
+          eligible.sort(key=lambda item: version(item["tag_name"]), reverse=True)
+          versions = [version(item["tag_name"]) for item in eligible]
+          if not eligible or eligible[0]["tag_name"] != latest or len(set(versions)) != len(versions):
+              sys.exit("Latest release does not match the ordered stable releases.")
+          (folder / "delete.tsv").write_text(
+              "".join(f'{item["id"]}\t{item["tag_name"]}\n' for item in eligible[3:])
+          )
+          print("Keeping:", ", ".join(item["tag_name"] for item in eligible[:3]))
+          PY
+
+          apk="${APK_NAME//\{version\}/${tag#v}}"
+          digest="$(jq -er --arg name "$apk" '
+            [.assets[] | select(.name == $name)] |
+            if length == 1 then .[0].digest else error("Expected one APK asset") end
+          ' "$work/latest.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh release download "$tag" --repo "$EXPECTED_REPO" --pattern "$apk" --dir "$work"
+          printf '%s  %s\n' "${digest#sha256:}" "$work/$apk" | sha256sum --check
+
+          build_tools="$(find "${ANDROID_HOME:?}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$build_tools/apksigner" verify --print-certs "$work/$apk" > "$work/signers.txt"
+          mapfile -t signers < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' "$work/signers.txt")
+          [[ "${#signers[@]}" == 1 && "${signers[0],,}" == "$SIGNER_SHA256" ]]
+          "$build_tools/aapt2" dump badging "$work/$apk" > "$work/badging.txt"
+          version_name="$(sed -nE "s/^package: .*versionName='([^']+)'.*/\1/p" "$work/badging.txt")"
+          [[ "$version_name" == "${tag#v}" ]]
+
+          if [[ "$EVENT_NAME" != release || "$tag" == "$BASE_VERSION" ]]; then
+            echo "Preview only. Release tags that would be removed:"
+            cut -f2 "$work/delete.tsv"
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r id old_tag; do
+            current="$(gh api "$api/latest" --jq '.tag_name')"
+            [[ "$current" == "$tag" ]]
+            details="$(gh api "$api/$id" --jq '[.tag_name, .draft, .prerelease] | @tsv')"
+            [[ "$details" == "$old_tag"$'\tfalse\tfalse' ]]
+            echo "Deleting old release $old_tag"
+            gh api --method DELETE "$api/$id"
+          done < "$work/delete.tsv"
